@@ -1,0 +1,358 @@
+package com.taopik.mediadownloader.download
+
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
+import androidx.work.CoroutineWorker
+import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
+import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
+import androidx.work.WorkerParameters
+import androidx.work.workDataOf
+import com.taopik.mediadownloader.DownlyApplication
+import com.taopik.mediadownloader.MainActivity
+import com.taopik.mediadownloader.R
+import com.taopik.mediadownloader.data.BatchItem
+import com.taopik.mediadownloader.data.DownloadTask
+import com.taopik.mediadownloader.data.HistoryEntity
+import com.taopik.mediadownloader.data.MediaInfo
+import com.taopik.mediadownloader.data.Quality
+import com.taopik.mediadownloader.data.TaskStatus
+import com.taopik.mediadownloader.data.UrlTools
+import com.taopik.mediadownloader.data.mediaKindOf
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import java.io.File
+import java.io.IOException
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+
+/**
+ * Download queue backed by WorkManager: each task is a unique work request
+ * chained sequentially (one active yt-dlp process at a time), survives the
+ * app being backgrounded, retries on network failure with backoff, and runs
+ * as a foreground service with progress notification while active.
+ */
+class DownloadManager(private val app: DownlyApplication) {
+    private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
+    val tasks: StateFlow<List<DownloadTask>> = _tasks
+    private val cancelled = ConcurrentHashMap.newKeySet<String>()
+    private val paused = ConcurrentHashMap.newKeySet<String>()
+
+    fun enqueue(info: MediaInfo, quality: Quality): String {
+        val task = DownloadTask(
+            id = UUID.randomUUID().toString(), url = info.url, title = info.title,
+            thumbnail = info.thumbnail, platform = info.platform, quality = quality,
+        )
+        _tasks.update { listOf(task) + it }
+        schedule(task.id)
+        return task.id
+    }
+
+    fun enqueueBatch(items: List<BatchItem>, quality: Quality): String {
+        val batchId = UUID.randomUUID().toString()
+        val newTasks = items.map { item ->
+            DownloadTask(
+                id = UUID.randomUUID().toString(), url = item.url, title = item.title,
+                thumbnail = item.thumbnail, platform = item.platform,
+                quality = quality, batchId = batchId,
+                totalBytes = item.estimatedBytes,
+            )
+        }
+        _tasks.update { newTasks + it }
+        newTasks.forEach { schedule(it.id) }
+        return batchId
+    }
+
+    private fun schedule(taskId: String) {
+        val request = OneTimeWorkRequestBuilder<DownloadWorker>()
+            .setInputData(workDataOf(DownloadWorker.KEY_TASK_ID to taskId))
+            .setConstraints(
+                Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build(),
+            )
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .addTag(DownloadWorker.TAG)
+            .build()
+        WorkManager.getInstance(app)
+            .beginUniqueWork(DownloadWorker.CHAIN, ExistingWorkPolicy.APPEND_OR_REPLACE, request)
+            .enqueue()
+    }
+
+    /** Executed by [DownloadWorker]. Returns true on success. */
+    suspend fun executeTask(taskId: String): TaskOutcome {
+        val task = _tasks.value.firstOrNull { it.id == taskId }
+            ?: return TaskOutcome.Failure("Tugas tidak ditemukan")
+        if (taskId in cancelled) return TaskOutcome.Cancelled
+        if (taskId in paused) return TaskOutcome.Paused
+        update(taskId) { it.copy(status = TaskStatus.DOWNLOADING, error = null) }
+        return try {
+            val tmpDir = File(app.getExternalFilesDir(null), "tmp/$taskId")
+            val file: File = if (UrlTools.isDirectFile(task.url)) {
+                val name = task.url.substringBefore('?').substringAfterLast('/')
+                    .ifBlank { "unduhan.bin" }
+                DirectDownloader.download(
+                    task.url, File(tmpDir, name),
+                    isCancelled = { taskId in cancelled || taskId in paused },
+                ) { pct, speed, done, total ->
+                    update(taskId) {
+                        it.copy(
+                            progress = if (pct < 0) -1f else pct / 100f, speed = speed,
+                            downloadedBytes = done, totalBytes = total.coerceAtLeast(0),
+                            eta = etaText(done, total, speed),
+                        )
+                    }
+                }
+            } else {
+                YtDlpEngine.download(app, taskId, task.url, task.quality, tmpDir)
+                { pct, eta, speed ->
+                    update(taskId) {
+                        it.copy(
+                            progress = pct / 100f, speed = speed,
+                            eta = if (eta > 0) formatEta(eta) else "",
+                        )
+                    }
+                }
+            }
+            val size = file.length()
+            val settings = app.settingsRepository.settings.first()
+            val uri = StoragePublisher.publish(app, file, settings.folderTreeUri)
+            update(taskId) {
+                it.copy(
+                    status = TaskStatus.DONE, progress = 1f,
+                    outputUri = uri.toString(), outputName = file.name,
+                    downloadedBytes = size, totalBytes = size,
+                )
+            }
+            app.database.historyDao().insert(
+                HistoryEntity(
+                    id = task.id, url = task.url, title = task.title,
+                    thumbnail = task.thumbnail, platform = task.platform.label,
+                    quality = task.quality.label, outputUri = uri.toString(),
+                    outputName = file.name, sizeBytes = size,
+                    finishedAt = System.currentTimeMillis(),
+                    kind = mediaKindOf(file.name).name,
+                ),
+            )
+            DownloadNotifications.notifyDone(app, task.title)
+            TaskOutcome.Success
+        } catch (e: Exception) {
+            when {
+                taskId in paused -> {
+                    update(taskId) { it.copy(status = TaskStatus.PAUSED) }
+                    TaskOutcome.Paused
+                }
+                taskId in cancelled -> {
+                    update(taskId) { it.copy(status = TaskStatus.CANCELLED) }
+                    TaskOutcome.Cancelled
+                }
+                isNetworkError(e) -> {
+                    update(taskId) {
+                        it.copy(status = TaskStatus.QUEUED,
+                            error = "Jaringan terputus, akan dicoba lagi…")
+                    }
+                    TaskOutcome.Retry
+                }
+                else -> {
+                    update(taskId) {
+                        it.copy(status = TaskStatus.FAILED, error = friendlyError(e))
+                    }
+                    TaskOutcome.Failure(friendlyError(e))
+                }
+            }
+        }
+    }
+
+    sealed interface TaskOutcome {
+        data object Success : TaskOutcome
+        data object Retry : TaskOutcome
+        data object Paused : TaskOutcome
+        data object Cancelled : TaskOutcome
+        data class Failure(val message: String) : TaskOutcome
+    }
+
+    fun pause(id: String) {
+        paused += id
+        YtDlpEngine.cancel(id)
+        update(id) {
+            if (it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.QUEUED)
+                it.copy(status = TaskStatus.PAUSED) else it
+        }
+    }
+
+    fun resume(id: String) {
+        paused.remove(id); cancelled.remove(id)
+        update(id) { it.copy(status = TaskStatus.QUEUED, error = null) }
+        schedule(id)
+    }
+
+    fun cancel(id: String) {
+        cancelled += id
+        YtDlpEngine.cancel(id)
+        update(id) { it.copy(status = TaskStatus.CANCELLED) }
+    }
+
+    fun retry(id: String) {
+        cancelled.remove(id); paused.remove(id)
+        update(id) { it.copy(status = TaskStatus.QUEUED, error = null, progress = 0f) }
+        schedule(id)
+    }
+
+    fun remove(id: String) {
+        cancel(id)
+        _tasks.update { list -> list.filterNot { it.id == id } }
+    }
+
+    fun clearFinished() {
+        _tasks.update { list ->
+            list.filterNot {
+                it.status == TaskStatus.DONE || it.status == TaskStatus.CANCELLED
+            }
+        }
+    }
+
+    private fun update(id: String, transform: (DownloadTask) -> DownloadTask) {
+        _tasks.update { list -> list.map { if (it.id == id) transform(it) else it } }
+    }
+
+    private fun isNetworkError(e: Exception): Boolean =
+        e is IOException || listOf("timed out", "connection", "network", "unreachable")
+            .any { it in (e.message ?: "").lowercase() }
+
+    private fun etaText(done: Long, total: Long, speed: String): String {
+        if (total <= 0 || done <= 0 || done >= total) return ""
+        val m = Regex("""([\d.]+)\s*(MB|KB|B)/s""").find(speed) ?: return ""
+        val value = m.groupValues[1].toDoubleOrNull() ?: return ""
+        val bytesPerSec = when (m.groupValues[2]) {
+            "MB" -> value * 1_048_576
+            "KB" -> value * 1024
+            else -> value
+        }
+        if (bytesPerSec <= 0) return ""
+        return formatEta(((total - done) / bytesPerSec).toLong().coerceAtLeast(1))
+    }
+
+    private fun formatEta(seconds: Long): String = when {
+        seconds >= 3600 -> "${seconds / 3600}j ${(seconds % 3600) / 60}m"
+        seconds >= 60 -> "${seconds / 60}m ${seconds % 60}d"
+        else -> "${seconds}d"
+    }
+
+    private fun friendlyError(e: Exception): String {
+        val msg = e.message ?: e.javaClass.simpleName
+        return when {
+            "sign in" in msg.lowercase() || "login" in msg.lowercase() ||
+                "cookies" in msg.lowercase() ->
+                "Platform meminta login untuk konten ini. Downly hanya mengunduh " +
+                "konten publik. Coba konten lain atau perbarui yt-dlp di Pengaturan."
+            "private" in msg.lowercase() -> "Konten ini privat, tidak bisa diunduh."
+            "not available" in msg.lowercase() ->
+                "Konten tidak tersedia di wilayah/format ini."
+            "unsupported url" in msg.lowercase() ->
+                "Platform/tautan ini belum didukung."
+            else -> msg.take(240)
+        }
+    }
+}
+
+class DownloadWorker(
+    context: Context,
+    params: WorkerParameters,
+) : CoroutineWorker(context, params) {
+
+    override suspend fun getForegroundInfo(): ForegroundInfo =
+        DownloadNotifications.foregroundInfo(applicationContext, "Menyiapkan unduhan…")
+
+    override suspend fun doWork(): Result {
+        val taskId = inputData.getString(KEY_TASK_ID) ?: return Result.failure()
+        val app = applicationContext as DownlyApplication
+        runCatching {
+            setForeground(
+                DownloadNotifications.foregroundInfo(
+                    applicationContext,
+                    app.downloadManager.tasks.value
+                        .firstOrNull { it.id == taskId }?.title ?: "Mengunduh…",
+                ),
+            )
+        }
+        return when (val outcome = app.downloadManager.executeTask(taskId)) {
+            is DownloadManager.TaskOutcome.Success -> Result.success()
+            is DownloadManager.TaskOutcome.Retry ->
+                if (runAttemptCount < 3) Result.retry() else Result.failure()
+            is DownloadManager.TaskOutcome.Paused,
+            is DownloadManager.TaskOutcome.Cancelled -> Result.success()
+            is DownloadManager.TaskOutcome.Failure -> Result.failure()
+        }
+    }
+
+    companion object {
+        const val KEY_TASK_ID = "task_id"
+        const val TAG = "downly-download"
+        const val CHAIN = "downly-download-chain"
+    }
+}
+
+object DownloadNotifications {
+    private const val CHANNEL = "downloads"
+    private const val NOTIF_ID = 42
+
+    fun ensureChannel(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = context.getSystemService(NotificationManager::class.java)
+        if (manager.getNotificationChannel(CHANNEL) == null) {
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL, "Unduhan", NotificationManager.IMPORTANCE_LOW)
+                    .apply { description = "Progres unduhan Downly" },
+            )
+        }
+    }
+
+    fun foregroundInfo(context: Context, title: String): ForegroundInfo {
+        ensureChannel(context)
+        val open = PendingIntent.getActivity(
+            context, 0, Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Mengunduh dengan Downly")
+            .setContentText(title)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(0, 0, true)
+            .build()
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(NOTIF_ID, notif)
+        }
+    }
+
+    fun notifyDone(context: Context, title: String) {
+        ensureChannel(context)
+        val open = PendingIntent.getActivity(
+            context, 1, Intent(context, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notif = NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Unduhan selesai")
+            .setContentText(title)
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .build()
+        context.getSystemService(NotificationManager::class.java).notify(43, notif)
+    }
+}
