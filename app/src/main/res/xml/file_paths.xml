@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- App-private internal storage (temp downloads, crash.log). -->
+    <files-path name="files" path="." />
+    <cache-path name="cache" path="." />
+    <!-- Legacy Android 9- publish target, shared via FileProvider only. -->
+    <external-path name="public_downloads" path="Download/Downly/" />
+</paths>
