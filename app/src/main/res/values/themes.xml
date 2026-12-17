@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.Downly" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@android:color/white</item>
+    </style>
+    <style name="Theme.Downly.Splash" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#14082B</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/downly_splash_icon</item>
+        <item name="postSplashScreenTheme">@style/Theme.Downly</item>
+    </style>
+</resources>
